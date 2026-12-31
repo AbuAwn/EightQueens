@@ -1,0 +1,1051 @@
+namespace eight_queens
+
+priv const WIN_W: f32 = 1020.0
+priv const WIN_H: f32 = 796.0
+priv const MAX_DROPS: u64 = 48u64
+priv const NUM_DRIPS: u64 = 14u64
+priv const PREVIEW_SZ: f32 = 240.0
+priv const MINI_SZ: f32 = 128.0
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Select(u64),
+    SetRot(u64),
+    ToggleFlip,
+    ToggleRays,
+    ToggleCrimson,
+    ToggleBlood,
+    Next,
+    Prev,
+    Reset,
+    PointerMove { x: f32, y: f32 },
+    PointerLeave,
+    BoardHover { col: u64, row: u64 },
+    BoardLeave,
+    Tick,
+}
+
+@derive(Copy)
+pub struct BloodDrop {
+    pub active: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub r: f32 = 3.0
+    pub life: f32 = 0.0
+    pub max_life: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct HangingDrip {
+    pub x: f32 = 0.0
+    pub base_len: f32 = 18.0
+    pub cur_len: f32 = 18.0
+    pub vel_len: f32 = 0.0
+    pub sway: f32 = 0.0
+    pub vel_sway: f32 = 0.0
+    pub thick: f32 = 5.0
+}
+
+pub struct State {
+    pub fundamentals: [Board; 12]
+    pub orbit_sizes: [u8; 12]
+    pub selected: u64 = 0u64
+    pub rot: u64 = 0u64
+    pub flipped: bool = false
+    pub show_rays: bool = true
+    pub crimson_queens: bool = true
+    pub blood_fx: bool = true
+    pub cursor_x: f32 = -1000.0
+    pub cursor_y: f32 = -1000.0
+    pub cursor_in: bool = false
+    pub last_spawn_x: f32 = -1000.0
+    pub last_spawn_y: f32 = -1000.0
+    pub hover_col: u64 = 99u64
+    pub hover_row: u64 = 99u64
+    pub rng: u64 = 0x9e3779b97f4a7c15u64
+    pub drops: [BloodDrop; 48]
+    pub drips: [HangingDrip; 14]
+    pub drop_cursor: u64 = 0u64
+    pub animating: bool = false
+    pub active_drops: u64 = 0u64
+}
+
+@overflow(wrap)
+priv fn next_rand(mut s: State) -> f32 {
+    s.rng = s.rng * 6364136223846793005u64 + 1442695040888963407u64
+    let v = (s.rng >> 40u64) & 0xFFFFFFu64
+    v.to_f32() / 16777216.0f32
+}
+
+priv fn spawn_drop(mut s: State, x: f32, y: f32, vx: f32, vy: f32, r: f32, life: f32) {
+    let i = s.drop_cursor % MAX_DROPS
+    s.drop_cursor = s.drop_cursor + 1u64
+    s.drops[i] = BloodDrop {
+        active: true
+        x
+        y
+        vx
+        vy
+        r
+        life
+        max_life: life
+    }
+}
+
+priv fn spawn_splash(mut s: State, x: f32, y: f32, count: u64) {
+    if !s.blood_fx {
+        return
+    }
+    let sx = if s.cursor_in { x } else { WIN_W * 0.5f32 }
+    let sy = if s.cursor_in { y } else { 140.0f32 }
+    for _ in 0..count {
+        let rx = (next_rand(mut s) - 0.5f32) * 170.0f32
+        let ry = -next_rand(mut s) * 120.0f32 - 15.0f32
+        let rad = 2.2f32 + next_rand(mut s) * 4.2f32
+        let life = 0.55f32 + next_rand(mut s) * 0.55f32
+        spawn_drop(mut s, sx, sy, rx, ry, rad, life)
+    }
+}
+
+priv fn ensure_tick(s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.animating {
+        cmds.after(std.time.millis(16), .Tick)
+    }
+}
+
+priv fn make_state() -> State {
+    let fund = fundamental_solutions()
+    let boards: [Board; 12] = [
+        Board {}, Board {}, Board {}, Board {},
+        Board {}, Board {}, Board {}, Board {},
+        Board {}, Board {}, Board {}, Board {},
+    ]
+    let sizes: [u8; 12] = [8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8]
+    let n = if fund.len() < 12u64 { fund.len() } else { 12u64 }
+    for i in 0..n {
+        boards[i] = fund[i]
+        sizes[i] = orbit_size(fund[i]).to_u8()
+    }
+
+    let empty_drop = BloodDrop {}
+    let drops: [BloodDrop; 48] = [empty_drop; 48]
+
+    let xs: [f32; 14] = [
+        38.0, 96.0, 168.0, 232.0, 310.0, 396.0, 468.0,
+        542.0, 620.0, 694.0, 772.0, 846.0, 918.0, 978.0,
+    ]
+    let lens: [f32; 14] = [
+        18.0, 34.0, 14.0, 26.0, 12.0, 30.0, 16.0,
+        28.0, 14.0, 22.0, 32.0, 15.0, 25.0, 19.0,
+    ]
+    let thicks: [f32; 14] = [
+        4.6, 6.2, 4.0, 5.4, 3.8, 5.8, 4.2,
+        5.6, 4.0, 5.0, 6.0, 4.2, 5.2, 4.8,
+    ]
+    let drips: [HangingDrip; 14] = [HangingDrip {}; 14]
+    for i in 0..NUM_DRIPS {
+        drips[i] = HangingDrip {
+            x: xs[i]
+            base_len: lens[i]
+            cur_len: lens[i]
+            vel_len: 0.0
+            sway: 0.0
+            vel_sway: 0.0
+            thick: thicks[i]
+        }
+    }
+
+    State {
+        fundamentals: boards
+        orbit_sizes: sizes
+        drops
+        drips
+    }
+}
+
+/// Renders one vector chess queen using only 7 triangles (well under `CTX_TRIS = 128` for 8 queens!)
+/// plus `CAP_ROUND` strokes for crisp circular crown pearls, grounded shadow, band, and soft aura.
+priv fn draw_queen(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    sq: f32,
+    crimson: bool,
+    focused: bool,
+    detailed: bool,
+) {
+    let s = sq * (if detailed { 0.37f32 } else { 0.36f32 })
+
+    let top_ink = if crimson {
+        if focused { ui.Color.from_rgb(0xff6b6bu32, 1.0) } else { ui.Color.from_rgb(0xf87171u32, 1.0) }
+    } else {
+        ui.Color.from_rgb(0xffffffu32, 1.0)
+    }
+    let mid_ink = if crimson {
+        if focused { ui.Color.from_rgb(0xef4444u32, 1.0) } else { ui.Color.from_rgb(0xdc2626u32, 1.0) }
+    } else {
+        ui.Color.from_rgb(0xe4e4e7u32, 1.0)
+    }
+    let bot_ink = if crimson {
+        ui.Color.from_rgb(0x991b1bu32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xa1a1aau32, 1.0)
+    }
+    let accent = if crimson {
+        ui.Color.from_rgb(0xffe4e6u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xdc2626u32, 1.0)
+    }
+    let outline = ui.Color.srgb(12u8, 8u8, 10u8, 0.72f32)
+
+    // Soft halo ring behind focused queen (0 triangles, 1 stroke)
+    if focused {
+        let halo_st = ui.canvas.StrokeStyle {
+            width: 2.0f32
+            ink: ui.Color.srgb(239u8, 68u8, 68u8, 0.55f32)
+            caps: ui.CAP_ROUND
+        }
+        c.ring(ui.canvas.Pt.new(cx, cy), sq * 0.44f32, 0.0f32, 6.2831853f32, 1.0f32, halo_st)
+    }
+
+    // Grounded soft shadow bar under plinth (0 triangles, 1 round-cap stroke)
+    let sh_st = ui.canvas.StrokeStyle {
+        width: if detailed { s * 0.34f32 } else { s * 0.36f32 }
+        ink: ui.Color.srgb(0u8, 0u8, 0u8, 0.52f32)
+        caps: ui.CAP_ROUND
+    }
+    c.line(
+        ui.canvas.Pt.new(cx - s * 0.68f32, cy + s * 0.72f32),
+        ui.canvas.Pt.new(cx + s * 0.68f32, cy + s * 0.72f32),
+        sh_st,
+    )
+
+    // Crown vertices
+    let base_l = ui.canvas.Pt.new(cx - s * 0.76f32, cy + s * 0.64f32)
+    let base_r = ui.canvas.Pt.new(cx + s * 0.76f32, cy + s * 0.64f32)
+    let waist_l = ui.canvas.Pt.new(cx - s * 0.56f32, cy + s * 0.30f32)
+    let waist_r = ui.canvas.Pt.new(cx + s * 0.56f32, cy + s * 0.30f32)
+    let body_l = ui.canvas.Pt.new(cx - s * 0.80f32, cy - s * 0.24f32)
+    let body_r = ui.canvas.Pt.new(cx + s * 0.80f32, cy - s * 0.24f32)
+    let dip_l = ui.canvas.Pt.new(cx - s * 0.30f32, cy - s * 0.12f32)
+    let dip_r = ui.canvas.Pt.new(cx + s * 0.30f32, cy - s * 0.12f32)
+    let tip_l = ui.canvas.Pt.new(cx - s * 0.88f32, cy - s * 0.58f32)
+    let tip_m = ui.canvas.Pt.new(cx, cy - s * 0.82f32)
+    let tip_r = ui.canvas.Pt.new(cx + s * 0.88f32, cy - s * 0.58f32)
+
+    // 1-2: Lower plinth (Gouraud shaded)
+    c.tri(base_l, base_r, waist_r, bot_ink, bot_ink, mid_ink, 0u32)
+    c.tri(base_l, waist_r, waist_l, bot_ink, mid_ink, mid_ink, 0u32)
+
+    // 3-4: Flared crown body
+    c.tri(waist_l, waist_r, body_r, mid_ink, mid_ink, top_ink, 0u32)
+    c.tri(waist_l, body_r, body_l, mid_ink, top_ink, top_ink, 0u32)
+
+    // 5-7: Three sharp royal crown spikes
+    c.tri(body_l, dip_l, tip_l, mid_ink, mid_ink, top_ink, 0u32)
+    c.tri(dip_l, dip_r, tip_m, mid_ink, mid_ink, top_ink, 0u32)
+    c.tri(dip_r, body_r, tip_r, mid_ink, mid_ink, top_ink, 0u32)
+
+    // Crisp rim outline on inspector board (strokes only)
+    if detailed {
+        let rim_st = ui.canvas.StrokeStyle {
+            width: 0.95f32
+            ink: outline
+            caps: ui.CAP_ROUND
+        }
+        c.line(base_l, base_r, rim_st)
+        c.line(base_l, waist_l, rim_st)
+        c.line(base_r, waist_r, rim_st)
+        c.line(waist_l, body_l, rim_st)
+        c.line(waist_r, body_r, rim_st)
+        c.line(body_l, tip_l, rim_st)
+        c.line(tip_l, dip_l, rim_st)
+        c.line(dip_l, tip_m, rim_st)
+        c.line(tip_m, dip_r, rim_st)
+        c.line(dip_r, tip_r, rim_st)
+        c.line(tip_r, body_r, rim_st)
+    }
+
+    // Band accent across plinth waist
+    let band_st = ui.canvas.StrokeStyle {
+        width: if detailed { 1.8f32 } else { 1.15f32 }
+        ink: accent
+        caps: ui.CAP_ROUND
+    }
+    c.line(
+        ui.canvas.Pt.new(cx - s * 0.56f32, cy + s * 0.42f32),
+        ui.canvas.Pt.new(cx + s * 0.56f32, cy + s * 0.42f32),
+        band_st,
+    )
+
+    // Circular crown tip pearls rendered with zero-length CAP_ROUND strokes (0 triangles!)
+    let p_side = ui.canvas.StrokeStyle {
+        width: if detailed { s * 0.36f32 } else { s * 0.40f32 }
+        ink: accent
+        caps: ui.CAP_ROUND
+    }
+    let p_mid = ui.canvas.StrokeStyle {
+        width: if detailed { s * 0.42f32 } else { s * 0.46f32 }
+        ink: accent
+        caps: ui.CAP_ROUND
+    }
+    c.line(tip_l, ui.canvas.Pt.new(tip_l.x + 0.01f32, tip_l.y), p_side)
+    c.line(tip_m, ui.canvas.Pt.new(tip_m.x + 0.01f32, tip_m.y), p_mid)
+    c.line(tip_r, ui.canvas.Pt.new(tip_r.x + 0.01f32, tip_r.y), p_side)
+
+    // Subtle ruby/white center jewel dot
+    if detailed {
+        let j_st = ui.canvas.StrokeStyle {
+            width: s * 0.22f32
+            ink: accent
+            caps: ui.CAP_ROUND
+        }
+        c.line(
+            ui.canvas.Pt.new(cx, cy + s * 0.05f32),
+            ui.canvas.Pt.new(cx + 0.01f32, cy + s * 0.05f32),
+            j_st,
+        )
+    }
+}
+
+priv fn draw_attack_rays(
+    mut c: ui.canvas.Ctx,
+    b: Board,
+    sq: f32,
+    board_sz: f32,
+    hover_col: u64,
+    hover_row: u64,
+) {
+    let hovered_has_q = hover_col < 8u64 && hover_row < 8u64 && (8u64 - b.cols[hover_col].to_u64()) == hover_row
+    let dim_st = ui.canvas.StrokeStyle {
+        width: 1.0f32
+        ink: ui.Color.srgb(220u8, 38u8, 38u8, if hovered_has_q { 0.14f32 } else { 0.28f32 })
+    }
+    let bright_st = ui.canvas.StrokeStyle {
+        width: 2.0f32
+        ink: ui.Color.srgb(248u8, 113u8, 113u8, 0.78f32)
+        caps: ui.CAP_ROUND
+    }
+
+    for col in 0..8u64 {
+        let row_idx = 8u64 - b.cols[col].to_u64()
+        let is_focus = hovered_has_q && col == hover_col
+        let st = if is_focus { bright_st } else { dim_st }
+        let cx = (col.to_f32() + 0.5f32) * sq
+        let cy = (row_idx.to_f32() + 0.5f32) * sq
+
+        // Row & column
+        c.line(ui.canvas.Pt.new(0.0f32, cy), ui.canvas.Pt.new(board_sz, cy), st)
+        c.line(ui.canvas.Pt.new(cx, 0.0f32), ui.canvas.Pt.new(cx, board_sz), st)
+
+        // Diagonals
+        let d_tl = if cx < cy { cx } else { cy }
+        let d_br = if (board_sz - cx) < (board_sz - cy) { board_sz - cx } else { board_sz - cy }
+        c.line(ui.canvas.Pt.new(cx - d_tl, cy - d_tl), ui.canvas.Pt.new(cx + d_br, cy + d_br), st)
+
+        let d_tr = if (board_sz - cx) < cy { board_sz - cx } else { cy }
+        let d_bl = if cx < (board_sz - cy) { cx } else { board_sz - cy }
+        c.line(ui.canvas.Pt.new(cx + d_tr, cy - d_tr), ui.canvas.Pt.new(cx - d_bl, cy + d_bl), st)
+    }
+}
+
+priv fn paint_queens_overlay(
+    mut c: ui.canvas.Ctx,
+    b: Board,
+    board_sz: f32,
+    show_rays: bool,
+    crimson_queens: bool,
+    detailed: bool,
+    hover_col: u64,
+    hover_row: u64,
+) {
+    let sq = board_sz / 8.0f32
+    if show_rays {
+        draw_attack_rays(mut c, b, sq, board_sz, hover_col, hover_row)
+    }
+    let hovered_has_q = hover_col < 8u64 && hover_row < 8u64 && (8u64 - b.cols[hover_col].to_u64()) == hover_row
+    for col in 0..8u64 {
+        let row_idx = 8u64 - b.cols[col].to_u64()
+        let cx = (col.to_f32() + 0.5f32) * sq
+        let cy = (row_idx.to_f32() + 0.5f32) * sq
+        let focused = detailed && hovered_has_q && col == hover_col
+        draw_queen(mut c, cx, cy, sq, crimson_queens, focused, detailed)
+    }
+}
+
+/// Renders an 8x8 board using native GPU quads (`v.rect`, 0 triangles!) stacked under the queen canvas.
+priv fn draw_board(
+    mut v: ui.View<Msg>,
+    key: str,
+    b: Board,
+    board_sz: f32,
+    selected: bool,
+    show_rays: bool,
+    crimson_queens: bool,
+    detailed: bool,
+    hover_col: u64,
+    hover_row: u64,
+) {
+    let sq = board_sz / 8.0f32
+    let dark_col = if selected {
+        ui.Color.from_rgb(0x21191cu32, 1.0)
+    } else {
+        ui.Color.from_rgb(0x1c1c22u32, 1.0)
+    }
+    let light_col = if selected {
+        ui.Color.from_rgb(0x3f2e32u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0x34343eu32, 1.0)
+    }
+    let hover_col_bg = ui.Color.from_rgb(0x5b2128u32, 1.0)
+    let dark_st = v.style(ui.Style { bg: .Some(dark_col) })
+    let light_st = v.style(ui.Style { bg: .Some(light_col) })
+    let hov_st = v.style(ui.Style { bg: .Some(hover_col_bg) })
+
+    v.stack(key, ui.Box { w: .Fixed { pt: board_sz }, h: .Fixed { pt: board_sz } }) { mut v =>
+        // Layer 1: crisp 8x8 GPU quad tiles (0 triangles consumed!)
+        v.col("tiles_${key}", ui.Box { w: .Fixed { pt: board_sz }, h: .Fixed { pt: board_sz }, gap: 0.0 }) { mut v =>
+            for r in 0..8u64 {
+                v.row("tr_${r}", ui.Box { w: .Fixed { pt: board_sz }, h: .Fixed { pt: sq }, gap: 0.0 }) { mut v =>
+                    for col in 0..8u64 {
+                        let is_hov = detailed && r == hover_row && col == hover_col
+                        let st = if is_hov {
+                            hov_st
+                        } else if ((r + col) % 2u64) == 0u64 {
+                            light_st
+                        } else {
+                            dark_st
+                        }
+                        v.rect("sq_${r}_${col}", ui.Box { w: .Fixed { pt: sq }, h: .Fixed { pt: sq }, style: st })
+                    }
+                }
+            }
+        }
+        // Layer 2: attack rays + Gouraud-shaded vector queens (56 tris << 128!)
+        v.canvas_static("q_${key}", ui.Size { w: board_sz, h: board_sz }) { mut c =>
+            paint_queens_overlay(mut c, b, board_sz, show_rays, crimson_queens, detailed, hover_col, hover_row)
+        }
+    }
+}
+
+/// Draws interactive hanging blood drips anchored along the header divider line
+/// plus velocity-stretched glossy droplets following the cursor.
+priv fn paint_blood_layer(mut c: ui.canvas.Ctx, s: State) {
+    if !s.blood_fx {
+        return
+    }
+    let bar_y = 66.0f32
+
+    // Subtle blood film along the top divider under the header bar
+    let film_st = ui.canvas.StrokeStyle {
+        width: 2.2f32
+        ink: ui.Color.srgb(153u8, 27u8, 27u8, 0.72f32)
+        caps: ui.CAP_ROUND
+    }
+    c.line(ui.canvas.Pt.new(24.0f32, bar_y), ui.canvas.Pt.new(WIN_W - 24.0f32, bar_y), film_st)
+
+    // 14 interactive hanging blood drips that stretch & sway toward the cursor!
+    for i in 0..NUM_DRIPS {
+        let d = s.drips[i]
+        let top = ui.canvas.Pt.new(d.x, bar_y)
+        let tip = ui.canvas.Pt.new(d.x + d.sway, bar_y + d.cur_len)
+        let mid = ui.canvas.Pt.new(d.x + d.sway * 0.35f32, bar_y + d.cur_len * 0.55f32)
+
+        // Deep ruby stalk
+        let stalk_st = ui.canvas.StrokeStyle {
+            width: d.thick * 0.62f32
+            ink: ui.Color.from_rgb(0x991b1bu32, 0.92f32)
+            caps: ui.CAP_ROUND
+        }
+        c.quad_bezier(top, mid, tip, stalk_st)
+
+        // Glossy hanging droplet bulb at the tip
+        let bulb_st = ui.canvas.StrokeStyle {
+            width: d.thick * 1.45f32
+            ink: ui.Color.from_rgb(0xdc2626u32, 0.96f32)
+            caps: ui.CAP_ROUND
+        }
+        c.line(tip, ui.canvas.Pt.new(tip.x + 0.01f32, tip.y + 0.5f32), bulb_st)
+
+        // Specular highlight dot
+        let glint_st = ui.canvas.StrokeStyle {
+            width: d.thick * 0.42f32
+            ink: ui.Color.srgb(255u8, 228u8, 230u8, 0.80f32)
+            caps: ui.CAP_ROUND
+        }
+        c.line(
+            ui.canvas.Pt.new(tip.x - d.thick * 0.24f32, tip.y - d.thick * 0.22f32),
+            ui.canvas.Pt.new(tip.x - d.thick * 0.23f32, tip.y - d.thick * 0.22f32),
+            glint_st,
+        )
+    }
+
+    // Dynamic cursor-trail & splash blood droplets
+    for i in 0..MAX_DROPS {
+        let p = s.drops[i]
+        if !p.active {
+            continue
+        }
+        let t = p.life / p.max_life
+        let alpha = if t < 0.0f32 { 0.0f32 } else if t > 1.0f32 { 1.0f32 } else { t }
+        let r = p.r * (0.35f32 + 0.65f32 * alpha)
+        // Slight velocity tail for organic liquid motion
+        let tx = p.x - p.vx * 0.020f32
+        let ty = p.y - p.vy * 0.020f32
+        let body_st = ui.canvas.StrokeStyle {
+            width: r * 2.0f32
+            ink: ui.Color.srgb(220u8, 38u8, 38u8, alpha * 0.90f32)
+            caps: ui.CAP_ROUND
+        }
+        c.line(ui.canvas.Pt.new(tx, ty), ui.canvas.Pt.new(p.x + 0.01f32, p.y), body_st)
+
+        // Bright glossy specular dot
+        let hi_st = ui.canvas.StrokeStyle {
+            width: r * 0.62f32
+            ink: ui.Color.srgb(254u8, 202u8, 202u8, alpha * 0.85f32)
+            caps: ui.CAP_ROUND
+        }
+        c.line(
+            ui.canvas.Pt.new(p.x - r * 0.28f32, p.y - r * 0.28f32),
+            ui.canvas.Pt.new(p.x - r * 0.27f32, p.y - r * 0.28f32),
+            hi_st,
+        )
+    }
+}
+
+priv fn draw_mini_card(s: State, idx: u64, mut v: ui.View<Msg>, t: ui.Theme) {
+    let is_sel = s.selected == idx
+    let is_sym = s.orbit_sizes[idx] == 4u8
+    let b = s.fundamentals[idx]
+
+    let border_col = if is_sel { t.accent } else { t.border }
+    let border_w = if is_sel { 1.5f32 } else { 1.0f32 }
+    let bg_col = if is_sel {
+        ui.Color.from_rgb(0x211618u32, 1.0)
+    } else {
+        t.surface
+    }
+    let hover_col = if is_sel {
+        ui.Color.from_rgb(0x291a1du32, 1.0)
+    } else {
+        ui.Color.from_rgb(0x212128u32, 1.0)
+    }
+
+    let card_st = v.style(ui.Style {
+        radius: 12.0
+        corners: .Squircle
+        bg: .Some(bg_col)
+        hover_bg: .Some(hover_col)
+        border_w
+        border: .Some(border_col)
+        pad: ui.Insets.all(10.0)
+    })
+    let frame_st = v.style(ui.Style {
+        radius: 6.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(if is_sel { ui.Color.srgb(220u8, 38u8, 38u8, 0.55f32) } else { t.border })
+        clip_children: true
+    })
+    let num_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(if is_sel { t.text } else { t.muted })
+    })
+    let compact_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_MONO)
+        color: .Some(if is_sym { t.accent } else { t.subtle })
+    })
+
+    let label_num = "#${idx + 1u64}"
+    let label_meta = if is_sym { "180° · 4" } else { "8 var" }
+
+    // Compact permutation string like "15863724"
+    let perm = ""
+    for c_i in 0..8u64 {
+        std.text.push_u64(mut perm, b.cols[c_i].to_u64())
+    }
+
+    v.col("card_${idx}", ui.Box { w: .Fixed { pt: 152.0 }, gap: 7.0, align: .Center, style: card_st }) { mut v =>
+        v.on_click(.Select(idx))
+        v.col("bframe_${idx}", ui.Box { w: .Fixed { pt: MINI_SZ }, h: .Fixed { pt: MINI_SZ }, style: frame_st }) { mut v =>
+            draw_board(mut v, "mini_${idx}", b, MINI_SZ, is_sel, false, s.crimson_queens, false, 99u64, 99u64)
+        }
+        v.row("cap_${idx}", ui.Box { w: .Fixed { pt: MINI_SZ }, align: .Center }) { mut v =>
+            v.text("num_${idx}", label_num, num_st)
+            v.space()
+            v.text("meta_${idx}", label_meta, compact_st)
+        }
+        v.row("perm_${idx}", ui.Box { w: .Fixed { pt: MINI_SZ }, align: .Center }) { mut v =>
+            v.text("ptxt_${idx}", perm, compact_st)
+            v.space()
+            let dot_st = v.style(ui.Style {
+                radius: 3.0
+                corners: .Circle
+                bg: .Some(if is_sel { t.accent } else { ui.Color.from_rgb(0x3f3f46u32, 1.0) })
+            })
+            v.rect("dot_${idx}", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+        }
+    }
+}
+
+priv fn draw_inspector(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
+    let idx = s.selected
+    let base = s.fundamentals[idx]
+    let shown = transform(base, s.rot, s.flipped)
+    let is_sym = is_rot180_symmetric(base)
+    let is_valid = is_solution(shown)
+
+    let card_st = v.style(ui.Style {
+        radius: 12.0
+        corners: .Squircle
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.all(12.0)
+    })
+    let ctrl_st = v.style(ui.Style {
+        radius: 12.0
+        corners: .Squircle
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        clip_children: true
+    })
+    let board_frame_st = v.style(ui.Style {
+        radius: 8.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(220u8, 38u8, 38u8, 0.35f32))
+        clip_children: true
+    })
+    let head_st = v.style(ui.Style {
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    let mono_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+        color: .Some(t.muted)
+    })
+    let subtle_mono_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_MONO)
+        color: .Some(t.subtle)
+    })
+    let coord_axis_st = v.style(ui.Style {
+        font: ui.Font.sized(9.5, ui.FACE_MONO)
+        color: .Some(t.subtle)
+    })
+    let sym_note_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_MEDIUM)
+        color: .Some(t.accent)
+    })
+
+    let is_same_as_base = (s.rot != 0u64 || s.flipped) && (shown == base)
+    let badge_label = if is_sym { "180° · 4 var" } else { "8 variants" }
+    let badge_tone: ui.kit.BadgeTone = if is_sym { .Accent } else { .Neutral }
+
+    let vec_str = format_board(shown)
+    let alg_str = format_algebraic(shown)
+    let rot_labels = ["0°", "90°", "180°", "270°"]
+    let files = ["a", "b", "c", "d", "e", "f", "g", "h"]
+
+    // Build compact hover readout for inspected square
+    let hover_has_q = s.hover_col < 8u64 && s.hover_row < 8u64 && (8u64 - shown.cols[s.hover_col].to_u64()) == s.hover_row
+    let hover_info = if hover_has_q {
+        let rank_num = 8u64 - s.hover_row
+        "Queen on ${files[s.hover_col]}${rank_num} · 0 attacks"
+    } else if is_same_as_base {
+        "Matches base orientation (symmetric)"
+    } else {
+        "Hover any queen to isolate its rays"
+    }
+
+    let next_btn = ui.kit.ButtonStyle {
+        kind: .Primary
+        size: .Lg
+        radius: 10.0
+        fill: true
+    }
+    let reset_btn = ui.kit.ButtonStyle {
+        kind: .Secondary
+        size: .Lg
+        radius: 10.0
+        disabled: s.rot == 0u64 && !s.flipped
+    }
+
+    v.col("inspector", ui.Box { w: .Fixed { pt: 306.0 }, gap: 10.0 }) { mut v =>
+        // Preview card
+        v.col("preview_card", ui.Box { gap: 8.0, align: .Center, style: card_st }) { mut v =>
+            v.row("preview_head", ui.Box { w: .Fixed { pt: 276.0 }, align: .Center }) { mut v =>
+                v.text("preview_title", "Solution #${idx + 1u64}", head_st)
+                v.space()
+                ui.kit.badge(mut v, "orbit_badge", badge_label, badge_tone, .Dark)
+            }
+
+            // Board with rank (8..1) and file (a..h) chess coordinates
+            v.row("board_with_ranks", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                v.col("ranks", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: PREVIEW_SZ }, gap: 0.0 }) { mut v =>
+                    for r in 0..8u64 {
+                        v.row("rk_${r}", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: PREVIEW_SZ / 8.0f32 }, align: .Center, justify: .Center }) { mut v =>
+                            v.text("rt_${r}", "${8u64 - r}", coord_axis_st)
+                        }
+                    }
+                }
+                v.col("preview_frame", ui.Box { w: .Fixed { pt: PREVIEW_SZ }, h: .Fixed { pt: PREVIEW_SZ }, style: board_frame_st }) { mut v =>
+                    draw_board(mut v, "big", shown, PREVIEW_SZ, true, s.show_rays, s.crimson_queens, true, s.hover_col, s.hover_row)
+                }
+                v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev =>
+                    match ev.kind {
+                        .Move => {
+                            let sq = PREVIEW_SZ / 8.0f32
+                            let c_f = ev.x / sq
+                            let r_f = ev.y / sq
+                            if c_f >= 0.0f32 && c_f < 8.0f32 && r_f >= 0.0f32 && r_f < 8.0f32 {
+                                .Send(.BoardHover { col: c_f.to_u64(), row: r_f.to_u64() })
+                            } else {
+                                .Send(.BoardLeave)
+                            }
+                        }
+                        .Leave => .Send(.BoardLeave)
+                        _ => .Pass
+                    }
+                }
+            }
+            v.row("files", ui.Box { w: .Fixed { pt: PREVIEW_SZ + 14.0 }, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: 0.0 }, gap: 0.0 }) { mut v =>
+                for fi in 0..8u64 {
+                    v.row("fl_${fi}", ui.Box { w: .Fixed { pt: PREVIEW_SZ / 8.0f32 }, justify: .Center }) { mut v =>
+                        v.text("ft_${fi}", files[fi], coord_axis_st)
+                    }
+                }
+            }
+
+            // Orbit uniqueness indicators (8 dihedral slots: distinct vs duplicate)
+            v.row("orbit_strip", ui.Box { w: .Fixed { pt: 276.0 }, gap: 4.0, align: .Center }) { mut v =>
+                let uniq_count = s.orbit_sizes[idx].to_u64()
+                v.text("orb_lbl", "Orbit:", subtle_mono_st)
+                for slot in 0..8u64 {
+                    let is_active = slot == (if s.flipped { 4u64 } else { 0u64 } + s.rot)
+                    let is_dup = slot >= uniq_count
+                    let pill_col = if is_active {
+                        t.accent
+                    } else if is_dup {
+                        ui.Color.from_rgb(0x27272au32, 0.55f32)
+                    } else {
+                        ui.Color.from_rgb(0x52525bu32, 1.0)
+                    }
+                    let pill_st = v.style(ui.Style {
+                        radius: 2.0
+                        corners: .Capsule
+                        bg: .Some(pill_col)
+                    })
+                    v.rect("orb_${slot}", ui.Box { w: .Fixed { pt: if is_active { 18.0 } else { 10.0 } }, h: .Fixed { pt: 4.0 }, style: pill_st })
+                }
+                v.space()
+                v.text("orb_cnt", "${uniq_count}/8", subtle_mono_st)
+            }
+
+            v.col("coords", ui.Box { w: .Fixed { pt: 276.0 }, gap: 3.0 }) { mut v =>
+                v.row("vec_row", ui.Box { align: .Center }) { mut v =>
+                    v.text("vec_txt", vec_str, mono_st)
+                    v.space()
+                    if is_valid {
+                        ui.kit.badge(mut v, "valid_badge", "valid", .Ok, .Dark)
+                    }
+                }
+                v.text("alg_txt", alg_str, subtle_mono_st)
+                v.text("hover_info", hover_info, if hover_has_q || is_same_as_base { sym_note_st } else { subtle_mono_st })
+            }
+        }
+
+        // Controls card (checklist.blood style with hairline dividers)
+        v.col("controls_card", ui.Box { style: ctrl_st }) { mut v =>
+            v.row("rot_row", ui.Box { pad: ui.Insets.xy(14.0, 10.0), align: .Center }) { mut v =>
+                ui.kit.segments(mut v, "rot_seg", rot_labels, s.rot, 276.0, .Dark) { i => .SetRot(i) }
+            }
+            ui.kit.divider_h(mut v, "d1", .Dark)
+            ui.kit.switch(mut v, "sw_flip", "Flip horizontally", s.flipped, .ToggleFlip, .Dark)
+            ui.kit.divider_h(mut v, "d2", .Dark)
+            ui.kit.switch(mut v, "sw_rays", "Show attack lines", s.show_rays, .ToggleRays, .Dark)
+            ui.kit.divider_h(mut v, "d3", .Dark)
+            ui.kit.switch(mut v, "sw_crimson", "Crimson queens", s.crimson_queens, .ToggleCrimson, .Dark)
+            ui.kit.divider_h(mut v, "d4", .Dark)
+            ui.kit.switch(mut v, "sw_blood", "Blood drops", s.blood_fx, .ToggleBlood, .Dark)
+        }
+
+        // Action buttons
+        v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "reset_btn", "Reset", reset_btn, .Dark, .Reset)
+            ui.kit.button(mut v, "next_btn", "Next solution", next_btn, .Dark, .Next)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(t.muted)
+    })
+    let subtle_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+        color: .Some(t.subtle)
+    })
+
+    // Full-window stack so interactive blood drips & cursor droplets float cleanly over the UI
+    v.stack("window_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { h: .Fill, gap: 18.0, style: root }) { mut v =>
+            // Header + animated crimson progress bar
+            v.col("top", ui.Box { gap: 10.0 }) { mut v =>
+                v.row("head", ui.Box { align: .Baseline }) { mut v =>
+                    v.text("title", "Eight Queens", title_st)
+                    v.space()
+                    v.text("count", "11×8 + 1×4 = 92  ·  ${s.selected + 1u64} of 12", muted_st)
+                }
+                let progress = v.spring("progress", (s.selected + 1u64).to_f32() / 12.0f32, motion.REFLOW)
+                ui.kit.progress_bar(mut v, "bar", progress, 0.0, .Dark)
+            }
+
+            // Main stage: 4x3 grid of all 12 fundamental solutions + inspector
+            v.row("stage", ui.Box { h: .Fill, gap: 20.0, align: .Start }) { mut v =>
+                v.col("grid", ui.Box { w: .Hug, gap: 12.0 }) { mut v =>
+                    for row_i in 0..3u64 {
+                        v.row("grow_${row_i}", ui.Box { w: .Hug, gap: 12.0, align: .Start }) { mut v =>
+                            for col_i in 0..4u64 {
+                                let idx = row_i * 4u64 + col_i
+                                draw_mini_card(s, idx, mut v, t)
+                            }
+                        }
+                    }
+                    v.row("foot", ui.Box { align: .Center }) { mut v =>
+                        v.text("foot_note", "Move cursor across the drips or click any board to inspect & splash.", subtle_st)
+                    }
+                }
+
+                draw_inspector(s, mut v, t)
+            }
+        }
+
+        // Visual-only interactive blood droplet overlay (does not intercept clicks!)
+        v.canvas_static("blood_fx_layer", ui.Size { w: WIN_W, h: WIN_H }) { mut c =>
+            paint_blood_layer(mut c, s)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev =>
+        match ev.kind {
+            .Move => .Send(.PointerMove { x: ev.x, y: ev.y })
+            .Leave => .Send(.PointerLeave)
+            _ => .Pass
+        }
+    }
+}
+
+priv fn step_physics(mut s: State, dt: f32) -> bool {
+    let any_moving = false
+
+    // Update dynamic droplets
+    let active_n: u64 = 0
+    for i in 0..MAX_DROPS {
+        let p = s.drops[i]
+        if !p.active {
+            continue
+        }
+        p.life = p.life - dt
+        if p.life <= 0.0f32 || p.y > WIN_H + 30.0f32 {
+            p.active = false
+            s.drops[i] = p
+            continue
+        }
+        p.vy = p.vy + 390.0f32 * dt
+        p.vx = p.vx * 0.985f32
+        p.x = p.x + p.vx * dt
+        p.y = p.y + p.vy * dt
+        s.drops[i] = p
+        active_n += 1u64
+        any_moving = true
+    }
+    s.active_drops = active_n
+
+    // Update spring-coupled hanging blood drips reacting to cursor proximity!
+    let bar_y = 66.0f32
+    for i in 0..NUM_DRIPS {
+        let d = s.drips[i]
+        let target_len = d.base_len
+        let target_sway = 0.0f32
+
+        if s.cursor_in && s.blood_fx {
+            let tip_y = bar_y + d.cur_len
+            let dx = s.cursor_x - d.x
+            let dy = s.cursor_y - tip_y
+            let dist_sq = dx * dx + dy * dy
+            let reach = 135.0f32
+            if dist_sq < reach * reach {
+                let prox = 1.0f32 - dist_sq / (reach * reach)
+                // Stretch downward with surface tension + sway softly toward cursor
+                target_len = d.base_len + prox * 38.0f32
+                let clamped_dx = if dx > 60.0f32 { 60.0f32 } else if dx < -60.0f32 { -60.0f32 } else { dx }
+                target_sway = clamped_dx * prox * 0.42f32
+            }
+        }
+
+        let k = 150.0f32
+        let damp = 10.5f32
+        let a_len = (target_len - d.cur_len) * k - d.vel_len * damp
+        d.vel_len = d.vel_len + a_len * dt
+        d.cur_len = d.cur_len + d.vel_len * dt
+
+        let a_sway = (target_sway - d.sway) * k - d.vel_sway * damp
+        d.vel_sway = d.vel_sway + a_sway * dt
+        d.sway = d.sway + d.vel_sway * dt
+
+        let err_l = target_len - d.cur_len
+        let err_s = target_sway - d.sway
+        if err_l * err_l > 0.02f32 || err_s * err_s > 0.02f32 || d.vel_len * d.vel_len > 0.05f32 || d.vel_sway * d.vel_sway > 0.05f32 {
+            any_moving = true
+        }
+        s.drips[i] = d
+    }
+
+    any_moving
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Select(i) => {
+            if i < 12u64 {
+                s.selected = i
+                spawn_splash(mut s, s.cursor_x, s.cursor_y, 7u64)
+                ensure_tick(s, mut cmds)
+                s.animating = s.blood_fx
+            }
+        }
+        .SetRot(r) => {
+            s.rot = r % 4u64
+            spawn_splash(mut s, s.cursor_x, s.cursor_y, 4u64)
+            if s.blood_fx {
+                ensure_tick(s, mut cmds)
+                s.animating = true
+            }
+        }
+        .ToggleFlip => s.flipped = !s.flipped
+        .ToggleRays => s.show_rays = !s.show_rays
+        .ToggleCrimson => s.crimson_queens = !s.crimson_queens
+        .ToggleBlood => {
+            s.blood_fx = !s.blood_fx
+            if !s.blood_fx {
+                for i in 0..MAX_DROPS {
+                    s.drops[i].active = false
+                }
+                s.active_drops = 0u64
+                s.animating = false
+            }
+        }
+        .Next => {
+            s.selected = (s.selected + 1u64) % 12u64
+            spawn_splash(mut s, s.cursor_x, s.cursor_y, 6u64)
+            if s.blood_fx {
+                ensure_tick(s, mut cmds)
+                s.animating = true
+            }
+        }
+        .Prev => s.selected = (s.selected + 11u64) % 12u64
+        .Reset => {
+            s.rot = 0u64
+            s.flipped = false
+        }
+        .PointerMove { x, y } => {
+            let dx = x - s.last_spawn_x
+            let dy = y - s.last_spawn_y
+            s.cursor_x = x
+            s.cursor_y = y
+            s.cursor_in = true
+            if s.blood_fx {
+                if dx * dx + dy * dy >= 180.0f32 {
+                    s.last_spawn_x = x
+                    s.last_spawn_y = y
+                    let vx = (next_rand(mut s) - 0.5f32) * 32.0f32
+                    let vy = 10.0f32 + next_rand(mut s) * 24.0f32
+                    let rad = 2.0f32 + next_rand(mut s) * 2.8f32
+                    spawn_drop(mut s, x, y, vx, vy, rad, 0.55f32 + next_rand(mut s) * 0.4f32)
+                }
+                ensure_tick(s, mut cmds)
+                s.animating = true
+            }
+        }
+        .PointerLeave => {
+            s.cursor_in = false
+            if s.blood_fx {
+                ensure_tick(s, mut cmds)
+                s.animating = true
+            }
+        }
+        .BoardHover { col, row } => {
+            s.hover_col = col
+            s.hover_row = row
+        }
+        .BoardLeave => {
+            s.hover_col = 99u64
+            s.hover_row = 99u64
+        }
+        .Tick => {
+            s.animating = false
+            let keep_going = step_physics(mut s, 0.016f32)
+            if keep_going {
+                s.animating = true
+                cmds.after(std.time.millis(16), .Tick)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let initial = make_state()
+    provide { ui.WindowHost } {
+        ui.app.run("Eight Queens", WIN_W, WIN_H, move initial, draw, on)
+    }
+}
+
+test "UI state initializes all 12 fundamentals and updates cleanly" {
+    let s = make_state()
+    assert s.selected == 0u64
+    let total: u64 = 0
+    for i in 0..12u64 {
+        assert is_solution(s.fundamentals[i])
+        total += s.orbit_sizes[i].to_u64()
+    }
+    assert total == 92u64
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Next, mut cmds)
+    assert s.selected == 1u64
+    on(mut s, .SetRot(2u64), mut cmds)
+    assert s.rot == 2u64
+    on(mut s, .ToggleFlip, mut cmds)
+    assert s.flipped
+    on(mut s, .Reset, mut cmds)
+    assert s.rot == 0u64 && !s.flipped
+    on(mut s, .PointerMove { x: 120.0, y: 80.0 }, mut cmds)
+    assert s.cursor_in
+    on(mut s, .Tick, mut cmds)
+    assert s.active_drops <= MAX_DROPS
+}
+
+test "queen overlay stays strictly under CTX_TRIS and CTX_STROKES" {
+    let b = fundamental_solutions()[0u64]
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, PREVIEW_SZ, PREVIEW_SZ), 0u64)
+    paint_queens_overlay(mut c, b, PREVIEW_SZ, true, true, true, 0u64, 7u64)
+    assert c.dropped() == 0u64
+}
+
+test "blood layer stays strictly under CTX_TRIS and CTX_STROKES" {
+    let s = make_state()
+    spawn_splash(mut s, 300.0, 200.0, 20u64)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, WIN_W, WIN_H), 0u64)
+    paint_blood_layer(mut c, s)
+    assert c.dropped() == 0u64
+}

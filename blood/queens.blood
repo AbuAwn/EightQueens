@@ -1,0 +1,245 @@
+namespace eight_queens
+
+/// A board configuration for the 8-queens puzzle.
+/// `cols[c]` stores the 1-indexed row (1..=8) of the queen in column `c` (0..=7).
+@derive(Copy, Eq)
+pub struct Board {
+    pub cols: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+/// Returns `true` when no two queens share a row or diagonal.
+pub fn is_solution(b: Board) -> bool {
+    for i in 0..8u64 {
+        let ri = b.cols[i].to_i64()
+        if ri < 1 || ri > 8 {
+            return false
+        }
+        for j in (i + 1)..8u64 {
+            let rj = b.cols[j].to_i64()
+            if ri == rj {
+                return false
+            }
+            let dc = j.to_i64() - i.to_i64()
+            let dr = rj - ri
+            if dr == dc || dr == -dc {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Rotates a board by 90 degrees (matches `rota` in the original Scala solver).
+pub fn rotate_90(b: Board) -> Board {
+    let out: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0..8u64 {
+        let new_col = (8u8 - b.cols[i]).to_u64()
+        out[new_col] = (i + 1u64).to_u8()
+    }
+    Board { cols: out }
+}
+
+/// Rotates a board `n` quarter-turns (modulo 4).
+pub fn rotate_n(b: Board, n: u64) -> Board {
+    let cur = b
+    let steps = n % 4u64
+    for _ in 0..steps {
+        cur = rotate_90(cur)
+    }
+    cur
+}
+
+/// Mirrors a board horizontally (matches `p.reverse` in the original Scala solver).
+pub fn flip(b: Board) -> Board {
+    let out: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0..8u64 {
+        out[i] = b.cols[7u64 - i]
+    }
+    Board { cols: out }
+}
+
+/// Applies rotation (0..3 quarter-turns) and optional horizontal flip.
+pub fn transform(b: Board, rot_steps: u64, flipped: bool) -> Board {
+    let r = rotate_n(b, rot_steps)
+    if flipped { flip(r) } else { r }
+}
+
+/// Returns the 7 other dihedral equivalents of `b` (rotations and flipped rotations).
+pub fn equivalents(b: Board) -> [Board; 7] {
+    let r1 = rotate_90(b)
+    let r2 = rotate_90(r1)
+    let r3 = rotate_90(r2)
+    let f0 = flip(b)
+    let f1 = rotate_90(f0)
+    let f2 = rotate_90(f1)
+    let f3 = rotate_90(f2)
+    [r1, r2, r3, f0, f1, f2, f3]
+}
+
+/// Returns `true` if `candidate` is a rotation or reflection of `other`.
+pub fn is_equivalent(candidate: Board, other: Board) -> bool {
+    if candidate == other {
+        return true
+    }
+    let eqs = equivalents(other)
+    for e in eqs {
+        if candidate == e {
+            return true
+        }
+    }
+    false
+}
+
+/// Counts distinct boards reachable from `b` via rotations and flips (8 or 4).
+pub fn orbit_size(b: Board) -> u64 {
+    let seen: Vec<Board> = []
+    seen.push(b)
+    let eqs = equivalents(b)
+    for e in eqs {
+        let dup = for s in seen {
+            if s == e {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            seen.push(e)
+        }
+    }
+    seen.len()
+}
+
+/// Returns `true` if `b` is symmetric under 180-degree rotation.
+pub fn is_rot180_symmetric(b: Board) -> bool {
+    rotate_n(b, 2u64) == b
+}
+
+/// Formats a board as a 1-indexed coordinate list like `[1, 5, 8, 6, 3, 7, 2, 4]`.
+pub fn format_board(b: Board) -> str {
+    let s = "["
+    for i in 0..8u64 {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        std.text.push_u64(mut s, b.cols[i].to_u64())
+    }
+    s.push("]")
+    s
+}
+
+/// Formats a board in algebraic chess notation like `a1 b5 c8 d6 e3 f7 g2 h4`.
+pub fn format_algebraic(b: Board) -> str {
+    let files = ["a", "b", "c", "d", "e", "f", "g", "h"]
+    let s = ""
+    for i in 0..8u64 {
+        if i > 0u64 {
+            s.push(" ")
+        }
+        s.push(files[i])
+        std.text.push_u64(mut s, b.cols[i].to_u64())
+    }
+    s
+}
+
+priv fn solve_backtrack(col: u64, mut cur: [u8; 8], mut used_row: [bool; 8], mut used_d1: [bool; 15], mut used_d2: [bool; 15], mut out: Vec<Board>) {
+    if col == 8u64 {
+        out.push(Board { cols: cur })
+        return
+    }
+    for row in 0..8u64 {
+        let d1 = row + 7u64 - col
+        let d2 = row + col
+        if !used_row[row] && !used_d1[d1] && !used_d2[d2] {
+            cur[col] = (row + 1u64).to_u8()
+            used_row[row] = true
+            used_d1[d1] = true
+            used_d2[d2] = true
+            solve_backtrack(col + 1u64, mut cur, mut used_row, mut used_d1, mut used_d2, mut out)
+            used_row[row] = false
+            used_d1[d1] = false
+            used_d2[d2] = false
+        }
+    }
+}
+
+/// Finds all 92 valid solutions to the 8-queens puzzle in lexicographic order.
+pub fn all_solutions() -> Vec<Board> {
+    let cur: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let used_row: [bool; 8] = [false, false, false, false, false, false, false, false]
+    let used_d1: [bool; 15] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let used_d2: [bool; 15] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let out: Vec<Board> = []
+    solve_backtrack(0u64, mut cur, mut used_row, mut used_d1, mut used_d2, mut out)
+    out
+}
+
+/// Deduplicates all 92 solutions under rotation and reflection to produce the 12 fundamental solutions.
+pub fn fundamental_solutions() -> Vec<Board> {
+    let all = all_solutions()
+    let fund: Vec<Board> = []
+    for sol in all {
+        let seen = for f in fund {
+            if is_equivalent(sol, f) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            fund.push(sol)
+        }
+    }
+    fund
+}
+
+test "finds all 92 valid solutions" {
+    let sols = all_solutions()
+    assert sols.len() == 92u64
+    for s in sols {
+        assert is_solution(s)
+    }
+}
+
+test "reduces to 12 fundamental solutions summing to 92 variants" {
+    let fund = fundamental_solutions()
+    assert fund.len() == 12u64
+    let total: u64 = 0
+    let sym_count: u64 = 0
+    for f in fund {
+        assert is_solution(f)
+        let n = orbit_size(f)
+        assert n == 4u64 || n == 8u64
+        if n == 4u64 {
+            sym_count += 1u64
+            assert is_rot180_symmetric(f)
+        }
+        total += n
+    }
+    assert sym_count == 1u64
+    assert total == 92u64
+}
+
+test "every solution belongs to exactly one fundamental orbit" {
+    let sols = all_solutions()
+    let fund = fundamental_solutions()
+    for s in sols {
+        let matches: u64 = 0
+        for f in fund {
+            if is_equivalent(s, f) {
+                matches += 1u64
+            }
+        }
+        assert matches == 1u64
+    }
+}
+
+test "rotation and flip are involutions" {
+    let fund = fundamental_solutions()
+    for f in fund {
+        assert rotate_n(f, 4u64) == f
+        assert flip(flip(f)) == f
+        assert is_solution(rotate_90(f))
+        assert is_solution(flip(f))
+    }
+}
